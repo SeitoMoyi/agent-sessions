@@ -11,7 +11,7 @@ cmds=(
   'update:update from GitHub' 'version:print version'
 )
 opts=(
-  '(-a --agent)'{-a,--agent}'[agent]:agent:(claude codex antigravity)'
+  '(-a --agent)'{-a,--agent}'[agent]:agent:(claude codex antigravity qodercn)'
   '(-y --yes)'{-y,--yes}'[skip confirmation]'
   '(-n --dry-run)'{-n,--dry-run}'[preview only]'
   '--purge[delete permanently instead of trashing]'
@@ -27,7 +27,7 @@ case $words[2] in
   restore)
     local -a b; b=(${(f)"$(command ls -1 ${AGENT_SESSIONS_TRASH:-$HOME/.agent-sessions-trash} 2>/dev/null)"})
     _describe -t batches 'trash batch' b ;;
-  list|ls) _arguments '(-a --agent)'{-a,--agent}'[agent]:agent:(claude codex antigravity)' \
+  list|ls) _arguments '(-a --agent)'{-a,--agent}'[agent]:agent:(claude codex antigravity qodercn)' \
              '(-q --query)'{-q,--query}'[keyword]:keyword:' '-n[max rows]:count:' ;;
   prune) _arguments $opts '(-d --days)'{-d,--days}'[older than N days]:days:' ;;
   *) _arguments $opts ;;

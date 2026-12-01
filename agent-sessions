@@ -1,5 +1,5 @@
 #!/bin/bash
-# agent-sessions (ags) - manage Claude Code / Codex / Antigravity agent sessions, Codeg aware.
+# agent-sessions (ags) - manage Claude Code / Codex / Antigravity / QoderCN agent sessions, Codeg aware.
 #
 #   ags [-a AGENT] [-n] [--purge]       pick sessions to remove (Space select, Enter confirm)
 #   ags list [-a AGENT] [-q KEYWORD] [-n COUNT]
@@ -15,15 +15,16 @@
 #   ags version
 #
 # <SEL>: number from the last `list` (3), a range (3-7), or a session-ID prefix (>=4 chars)
-# AGENT: claude | codex | antigravity (aliases: cc / cx / ag / agy)
+# AGENT: claude | codex | antigravity | qodercn (aliases: cc / cx / ag / agy / qoder / qd)
 # -n/--dry-run previews without changing anything (AGS_DRY_RUN=1 works too).
 # Deletions go to a trash dir (files + SQL backup of DB rows); --purge deletes permanently.
 #
 # Antigravity = Google's official agent (`agy`, native ACP via `agy acp`), data in
-# ~/.gemini/antigravity-cli. Override paths with CLAUDE_CONFIG_DIR, CODEX_HOME,
-# ANTIGRAVITY_DIR, CODEG_DB, AGENT_SESSIONS_TRASH.
+# ~/.gemini/antigravity-cli. QoderCN = `qodercn` / `qoderclicn` (also via `--acp`), data in
+# ~/.qoder-cn. Override paths with CLAUDE_CONFIG_DIR, CODEX_HOME, ANTIGRAVITY_DIR,
+# QODERCN_CONFIG_DIR, CODEG_DB, AGENT_SESSIONS_TRASH.
 set -uo pipefail
-AGS_VERSION="2.0.0"
+AGS_VERSION="2.1.0"
 
 if [[ "$EUID" -eq 0 ]]; then
   echo "Run agent-sessions without sudo; it only changes your own agent sessions." >&2
@@ -35,6 +36,7 @@ CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 CODEX_DIR="${CODEX_HOME:-$HOME/.codex}"
 AG_DIR="${ANTIGRAVITY_DIR:-$HOME/.gemini/antigravity-cli}"
 AG_SUMMARIES="$AG_DIR/conversation_summaries.db"
+QODER_DIR="${QODERCN_CONFIG_DIR:-$HOME/.qoder-cn}"   # same override the qodercn CLI honours
 CODEG_DB="${CODEG_DB:-$HOME/Library/Application Support/app.codeg/codeg.db}"
 TRASH_DIR="${AGENT_SESSIONS_TRASH:-$HOME/.agent-sessions-trash}"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/agent-sessions"
@@ -88,6 +90,7 @@ norm_agent() {
   case "${1:-}" in
     ""|all) echo all ;; claude|cc|claude_code) echo claude ;;
     codex|cx) echo codex ;; antigravity|ag|agy|gemini) echo antigravity ;;
+    qodercn|qoder|qoder-cn|qoderclicn|qd) echo qodercn ;;
     *) die "unknown agent: $1" ;;
   esac
 }
@@ -101,7 +104,7 @@ fmt_rows() {
     no warnings;
     my ($mode, $tw) = @ARGV;
     my $col = $ENV{AGS_COLOR};
-    my %ac = (claude => "\e[36m", codex => "\e[32m", antigravity => "\e[33m");
+    my %ac = (claude => "\e[36m", codex => "\e[32m", antigravity => "\e[33m", qodercn => "\e[35m");
     my ($red, $off) = $col ? ("\e[31m", "\e[0m") : ("", "");
     sub cw { my $c = shift; return 0 if $c =~ /[\p{Mn}\p{Me}\x{200B}-\x{200F}]/;
              return ($c =~ /[\p{Ea=W}\p{Ea=F}]/) ? 2 : 1 }
@@ -225,6 +228,59 @@ scan_antigravity() {
   done
 }
 
+# QoderCN (`qodercn` / `qoderclicn`): a Claude-Code-style layout under ~/.qoder-cn.
+#   projects/<proj>/<id>.jsonl          transcript (customTitle / aiTitle / lastPrompt records)
+#   projects/<proj>/<id>/               session state.json and subagent transcripts
+#   logs/sessions/<proj>/<id>/segments/<run>.jsonl   per-run event logs
+#   logs/runs/<run>/manifest.json       pid, cwd and project_id of each CLI process
+#   tmp/<proj>/{<id>, logs/session-<id>.jsonl, tool-outputs/session-<id>}, session-env/<id>,
+#   tasks/<id>, file-history/<id>
+# A session may exist only as a state dir or run log (e.g. an ACP session that never got a prompt).
+QD_UUID='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+qd_runs() {  # → $TMP/qdruns: run_id pid project_id cwd
+  : > "$TMP/qdruns"
+  ls "$QODER_DIR"/logs/runs/*/manifest.json >/dev/null 2>&1 || return 0
+  perl -0777 -ne 'my ($r) = /"run_id":\s*"([^"]*)"/; my ($p) = /"pid":\s*(\d+)/;
+    my ($j) = /"project_id":\s*"([^"]*)"/; my ($c) = /"cwd":\s*"((?:[^"\\]|\\.)*)"/;
+    print join("\t", $r // "", $p // "", $j // "", $c // ""), "\n"' "$QODER_DIR"/logs/runs/*/manifest.json > "$TMP/qdruns"
+}
+qd_title() {  # transcript → title; same records as Claude Code plus lastPrompt as a last resort
+  local t; t=$(claude_title "$1")
+  [ -z "$t" ] && t=$(grep -oE '"lastPrompt":"([^"\\]|\\.)*"' "$1" 2>/dev/null | tail -1 | sed -E 's/^"lastPrompt":"//; s/"$//')
+  printf '%s' "$t"
+}
+scan_qodercn() {
+  [ -d "$QODER_DIR" ] || return 0
+  local f d proj id path cwd title mz run pid active=" "
+  qd_runs
+  while IFS="$TAB" read -r run pid _ _; do         # live qodercn processes → sessions they log to
+    [ -n "$run" ] && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || continue
+    ps -p "$pid" -o command= 2>/dev/null | grep -qi qoder || continue   # pid reused by something else
+    for f in "$QODER_DIR"/logs/sessions/*/*/segments/"$run".jsonl; do
+      [ -f "$f" ] && { d=${f%/segments/*}; active="$active${d##*/} "; }
+    done
+  done < "$TMP/qdruns"
+  # candidate sessions: transcripts first so the .jsonl becomes the main path
+  { for f in "$QODER_DIR"/projects/*/*.jsonl; do [ -f "$f" ] && printf '%s\n' "$f"; done
+    for d in "$QODER_DIR"/projects/*/*/ "$QODER_DIR"/logs/sessions/*/*/; do [ -d "$d" ] && printf '%s\n' "${d%/}"; done
+  } | perl -ne 'chomp; my ($p, $id) = m{([^/]+)/([^/]+?)(?:\.jsonl)?$} or next;
+                next unless $id =~ /^'"$QD_UUID"'$/; print "$p\t$id\t$_\n" unless $seen{$id}++' > "$TMP/qdids"
+  while IFS="$TAB" read -r proj id path; do
+    cwd=""; title=""
+    if [ -f "$path" ]; then
+      cwd=$(grep -m1 -o '"cwd":"[^"]*"' "$path" | cut -d'"' -f4)
+      [[ "$CODEG_TITLED" == *" $id "* ]] || title=$(qd_title "$path")
+    fi
+    [ -z "$cwd" ] && [ -f "$QODER_DIR/projects/$proj/$id/state.json" ] &&
+      cwd=$(tr -d '\n' < "$QODER_DIR/projects/$proj/$id/state.json" | grep -oE '"workspaceDirectories": *\[ *"[^"]*"' | cut -d'"' -f4)
+    [ -z "$cwd" ] && cwd=$(awk -F'\t' -v p="$proj" '$3==p && $4!=""{print $4; exit}' "$TMP/qdruns")
+    # size of everything the session owns; newest mtime among its files
+    mz=$(related_files qodercn "$id" "$path" | tr '\n' '\0' | xargs -0 -I{} find {} -type f -print0 2>/dev/null |
+      xargs -0 "$STAT_BSD" -f '%m%t%z' 2>/dev/null | awk -F'\t' '{s+=$2} $1>m {m=$1} END{printf "%d\t%d", m, s}')
+    row qodercn "$id" "${mz%%$TAB*}" "${mz#*$TAB}" "$cwd" "$title" "$path" "$([[ "$active" == *" $id "* ]] && echo '*')"
+  done < "$TMP/qdids"
+}
+
 # Join metadata, drop unsafe IDs, mark sessions held open by a running agent
 # (lsof; Claude uses its own pid files), fill empty fields with "-".
 finish_index() {  # raw index file → stdout
@@ -245,7 +301,7 @@ finish_index() {  # raw index file → stdout
       if ($3 == "") { $3=smt[$7]+0; $4=ssz[$7]+0 }
       if ($2 in ct) $6=ct[$2]; else if ($6 == "" && ($2 in mt)) $6=mt[$2]
       if ($2 in mc) $5=mc[$2]
-      if ($6 == "" && $1 == "antigravity") $6="(untitled)"
+      if ($6 == "" && ($1 == "antigravity" || $1 == "qodercn")) $6="(untitled)"
       $6=tidy($6)
       if (($7 in open) && $8 !~ /\*/) $8="*" $8
       if ($2 in del) $8=$8 "D"
@@ -260,6 +316,7 @@ scan() {  # $1 = agent filter
   { [ "$a" = all ] || [ "$a" = claude ]      && scan_claude
     [ "$a" = all ] || [ "$a" = codex ]       && scan_codex
     [ "$a" = all ] || [ "$a" = antigravity ] && scan_antigravity
+    [ "$a" = all ] || [ "$a" = qodercn ]     && scan_qodercn
   } > "$TMP/raw"
   finish_index "$TMP/raw" | sort -t"$TAB" -k3,3nr
 }
@@ -280,7 +337,7 @@ cmd_list() {
   local agent=all q="" lim=0
   while [ $# -gt 0 ]; do case $1 in
     -a|--agent) agent=$2; shift;; -q|--query) q=$2; shift;; -n) lim=$2; shift;;
-    claude|cc|codex|cx|antigravity|ag|agy) agent=$1;;
+    claude|cc|codex|cx|antigravity|ag|agy|qodercn|qoder|qd) agent=$1;;
     *) die "list: unknown argument $1";; esac; shift; done
   [[ "$lim" =~ ^[0-9]+$ ]] || die "list: -n needs a number"
   scan "$agent" > "$TMP/idx"
@@ -294,7 +351,7 @@ resolve() {
   local tok a b
   for tok in "$@"; do
     # a number is a row of the last listing; past its end, a >=4-digit token is an ID prefix
-    if [[ "$tok" =~ ^[0-9]+$ ]] && { [ ${#tok} -lt 4 ] || [ "$tok" -le "$(wc -l < "$LAST" 2>/dev/null || echo 0)" ]; }; then
+    if [[ "$tok" =~ ^[0-9]+$ ]] && { [ ${#tok} -lt 4 ] || [ "$tok" -le "$(wc -l 2>/dev/null < "$LAST" || echo 0)" ]; }; then
       [ -s "$LAST" ] || die "no previous listing - run '$PROG list' first"
       sed -n "${tok}p" "$LAST" | grep . || die "no item #$tok"
     elif [[ "$tok" =~ ^([0-9]+)-([0-9]+)$ ]]; then
@@ -327,7 +384,7 @@ cmd_show() {
     fi
     echo "  First user messages:"
     case $agent in
-      claude) grep '"type":"user"' "$path" | grep -v '"tool_result"' | grep -v '"isMeta":true' \
+      claude|qodercn) [ -f "$path" ] && grep '"type":"user"' "$path" | grep -v '"tool_result"' | grep -v '"isMeta":true' \
                 | grep -oE '"(text|content)":"([^"\\]|\\.)*"' | sed -E 's/^"(text|content)":"//; s/"$//' ;;
       codex)  grep '"type":"user_message"' "$path" | grep -oE '"message":"([^"\\]|\\.)*"' | sed -E 's/^"message":"//; s/"$//' ;;
       antigravity) ag_user_msgs "$id" ;;
@@ -351,6 +408,20 @@ related_files() {  # agent id mainpath → files/dirs to remove
       for p in "$AG_DIR/conversations/$id.db" "$AG_DIR/conversations/$id.db-wal" "$AG_DIR/conversations/$id.db-shm" \
                "$AG_DIR/brain/$id" "$AG_DIR/annotations/$id.pbtxt" "$AG_DIR/annotations/$id.pb"; do
         [ -e "$p" ] && echo "$p"
+      done ;;
+    qodercn)   # $id is validated (valid_id / UUID), so these globs stay inside QODER_DIR
+      local sub subs="$id"
+      for p in "$QODER_DIR"/projects/*/"$id"; do   # subagent transcripts get their own tmp artifacts
+        [ -d "$p" ] && subs="$subs $(find "$p" -name 'agent-*.jsonl' 2>/dev/null | sed -E 's|.*/agent-||; s|\.jsonl$||' | grep -E '^[A-Za-z0-9_-]+$' | tr '\n' ' ')"
+      done
+      for p in "$QODER_DIR"/projects/*/"$id".jsonl "$QODER_DIR"/projects/*/"$id" "$QODER_DIR"/logs/sessions/*/"$id" \
+               "$QODER_DIR/session-env/$id" "$QODER_DIR/tasks/$id" "$QODER_DIR/file-history/$id" "$QODER_DIR"/todos/"$id"*.json; do
+        [ -e "$p" ] && echo "$p"
+      done
+      for sub in $subs; do
+        for p in "$QODER_DIR"/tmp/*/"$sub" "$QODER_DIR"/tmp/*/logs/session-"$sub".jsonl "$QODER_DIR"/tmp/*/tool-outputs/session-"$sub"; do
+          [ -e "$p" ] && echo "$p"
+        done
       done ;;
   esac
 }
@@ -411,6 +482,8 @@ delete_one() {  # agent id path
           rm_rows "$AG_SUMMARIES" "$t" "conversation_id='$id'"
         done
       fi ;;
+    qodercn)   # no shared index/history file; everything is per-session
+      while read -r p; do rm_path "$p"; done < <(related_files qodercn "$id" "$path") ;;
   esac
 }
 
@@ -669,7 +742,7 @@ cmd_interactive() {
   local agent=all running tw i
   parse_del_flags "$@"; set -- ${ARGS[@]+"${ARGS[@]}"}
   while [ $# -gt 0 ]; do case $1 in
-    -a|--agent) agent=$2; shift;; claude|cc|codex|cx|antigravity|ag|agy) agent=$1;;
+    -a|--agent) agent=$2; shift;; claude|cc|codex|cx|antigravity|ag|agy|qodercn|qoder|qd) agent=$1;;
     *) die "unknown argument $1 (see $PROG --help)";; esac; shift; done
   { [ -t 0 ] && [ -t 1 ]; } || { cmd_list -a "$agent"; return; }
 
@@ -711,7 +784,7 @@ usage() { awk 'NR>1 && !/^#/{exit} NR>1{sub(/^# ?/,""); print}' "$0"; }
 case "${1:-}" in
   -h|--help|help) usage ;;
   -V|--version|version) echo "agent-sessions $AGS_VERSION" ;;
-  ""|-*|claude|cc|codex|cx|antigravity|ag|agy) cmd_interactive "$@" ;;
+  ""|-*|claude|cc|codex|cx|antigravity|ag|agy|qodercn|qoder|qd) cmd_interactive "$@" ;;
   list|ls|l)     shift; cmd_list "$@" ;;
   show|s)        shift; cmd_show "$@" ;;
   rm|delete|del) shift; cmd_rm "$@" ;;
