@@ -1,0 +1,34 @@
+#compdef agent-sessions ags
+# zsh completion for agent-sessions / ags
+
+local -a cmds opts
+cmds=(
+  'list:list sessions'            'show:show one session'
+  'rm:remove sessions'            'prune:remove sessions older than N days'
+  'orphans:clean sessions deleted in Codeg'
+  'trash:list the session trash'  'restore:restore from the trash'
+  'empty-trash:empty the trash'   'log:recent operations'
+  'update:update from GitHub' 'version:print version'
+)
+opts=(
+  '(-a --agent)'{-a,--agent}'[agent]:agent:(claude codex antigravity)'
+  '(-y --yes)'{-y,--yes}'[skip confirmation]'
+  '(-n --dry-run)'{-n,--dry-run}'[preview only]'
+  '--purge[delete permanently instead of trashing]'
+  '(-f --force)'{-f,--force}'[include running sessions]'
+)
+
+if (( CURRENT == 2 )); then
+  _describe -t commands command cmds
+  _arguments $opts
+  return
+fi
+case $words[2] in
+  restore)
+    local -a b; b=(${(f)"$(command ls -1 ${AGENT_SESSIONS_TRASH:-$HOME/.agent-sessions-trash} 2>/dev/null)"})
+    _describe -t batches 'trash batch' b ;;
+  list|ls) _arguments '(-a --agent)'{-a,--agent}'[agent]:agent:(claude codex antigravity)' \
+             '(-q --query)'{-q,--query}'[keyword]:keyword:' '-n[max rows]:count:' ;;
+  prune) _arguments $opts '(-d --days)'{-d,--days}'[older than N days]:days:' ;;
+  *) _arguments $opts ;;
+esac

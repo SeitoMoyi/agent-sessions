@@ -1,0 +1,72 @@
+# agent-sessions (`ags`)
+
+A terminal tool for browsing, cleaning up and restoring local coding-agent sessions on macOS:
+**Claude Code**, **Codex** and **Antigravity** (Google's official `agy`, including sessions
+started through `agy acp`). It also knows about **Codeg**, so it removes
+the matching conversation rows and finds sessions you already deleted in the Codeg UI.
+
+Deleted sessions go to a trash folder, along with SQL backups of their database rows, so you can
+undo any removal with `ags restore`.
+
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/SeitoMoyi/agent-sessions/main/install.sh | bash
+```
+
+This installs `agent-sessions` and the short alias `ags` into `/usr/local/bin` and asks for sudo
+if it needs it. To install without sudo into `~/.local/bin`, run:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/SeitoMoyi/agent-sessions/main/install.sh | bash -s -- --user
+```
+
+From a clone: `./install.sh [--user | --prefix DIR]`.
+Update: `ags update`.
+Uninstall: `./install.sh --uninstall [--user]`. Your trash and logs are kept.
+
+Requirements: macOS with the stock `bash` 3.2+, `sqlite3`, `perl` and `curl`, all of which
+come with macOS.
+
+If [Mole](https://github.com/tw93/Mole) has a `sessions` command
+(`~/.config/mole/bin/sessions.sh`), the installer backs it up and replaces it with a forwarder,
+so `mo sessions` runs `ags`. Pass `--no-mole` to skip this.
+
+## Usage
+
+```sh
+ags                      # full-screen picker: ↑↓ move, Space select, A all, / filter, S order, Enter confirm
+ags list [-a AGENT] [-q KEYWORD] [-n COUNT]
+ags show <SEL>
+ags rm <SEL...> [-y] [-n] [--purge] [--force]
+ags prune --days N [-a AGENT]
+ags orphans              # sessions deleted in Codeg whose files remain
+ags trash                # list the trash
+ags restore <BATCH|BATCH/ENTRY>
+ags empty-trash
+ags log [N]              # recent operations
+ags update
+```
+
+- `<SEL>`: a row number from the last `list` (`3`), a range (`3-7`), or a session-ID prefix of at least 4 characters.
+- `AGENT`: `claude`, `codex` or `antigravity` (aliases `cc`, `cx`, `ag`, `agy`).
+- `-n` / `--dry-run` previews a command without changing anything.
+- `--purge` skips the trash and deletes permanently.
+- Sessions that a running agent holds open are flagged `*` and skipped unless you pass `--force`.
+
+## What gets removed
+
+| Agent | Files and rows |
+|---|---|
+| Claude Code | `~/.claude/projects/*/<id>.jsonl` and its side folder, `session-env/`, `file-history/`, `tasks/`, `debug/`, `todos/`, plus its `history.jsonl` lines |
+| Codex | `~/.codex/sessions/**/rollout-*-<id>.jsonl`, plus its `session_index.jsonl` and `history.jsonl` lines and its rows in the `state_*.sqlite` thread tables |
+| Antigravity (`agy`) | `~/.gemini/antigravity-cli/conversations/<id>.db{,-wal,-shm}`, `brain/<id>/` and `annotations/<id>.pbtxt`, plus its rows in `conversation_summaries.db` (index and full-text search) |
+| Codeg | its `conversation` row and the rows that cascade from it, in `~/Library/Application Support/app.codeg/codeg.db` |
+
+Paths can be overridden with `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `ANTIGRAVITY_DIR`, `CODEG_DB`
+and `AGENT_SESSIONS_TRASH` (default `~/.agent-sessions-trash`). Operations are logged to
+`~/.local/state/agent-sessions/operations.log`.
+
+## License
+
+MIT
