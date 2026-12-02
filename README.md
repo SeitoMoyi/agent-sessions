@@ -1,6 +1,6 @@
 # agent-sessions (`ags`)
 
-A terminal tool for browsing, cleaning up and restoring local coding-agent sessions on macOS:
+A terminal tool for browsing, cleaning up and restoring local coding-agent sessions on macOS and Linux:
 **Claude Code**, **Codex**, **Antigravity** (Google's official `agy`, including sessions
 started through `agy acp`) and **QoderCN** (`qodercn` / `qoderclicn`, including sessions started
 through `--acp`). It also knows about **Codeg**, so it removes
@@ -26,8 +26,9 @@ From a clone: `./install.sh [--user | --prefix DIR]`.
 Update: `ags update`.
 Uninstall: `./install.sh --uninstall [--user]`. Your trash and logs are kept.
 
-Requirements: macOS with the stock `bash` 3.2+, `sqlite3`, `perl` and `curl`, all of which
-come with macOS.
+Requirements: macOS with the stock `bash` 3.2+, or Linux with Bash 3.2+ and GNU coreutils;
+both need `sqlite3`, `perl` and `curl`. On Linux, install `lsof` as well to protect sessions
+held open by running agents. Arch/CachyOS packages: `bash sqlite perl curl lsof`.
 
 If [Mole](https://github.com/tw93/Mole) has a `sessions` command
 (`~/.config/mole/bin/sessions.sh`), the installer backs it up and replaces it with a forwarder,
@@ -64,7 +65,7 @@ ags update
 | Codex | `~/.codex/sessions/**/rollout-*-<id>.jsonl`, plus its `session_index.jsonl` and `history.jsonl` lines and its rows in the `state_*.sqlite` thread tables |
 | Antigravity (`agy`) | `~/.gemini/antigravity-cli/conversations/<id>.db{,-wal,-shm}`, `brain/<id>/` and `annotations/<id>.pbtxt`, plus its rows in `conversation_summaries.db` (index and full-text search) |
 | QoderCN (`qodercn`) | `~/.qoder-cn/projects/*/<id>.jsonl` and its side folder (state, subagents), `logs/sessions/*/<id>/`, `tmp/*/<id>/`, `tmp/*/logs/session-<id>.jsonl`, `tmp/*/tool-outputs/session-<id>/` (also for its subagents), `session-env/`, `tasks/`, `file-history/` |
-| Codeg | its `conversation` row and the rows that cascade from it, in `~/Library/Application Support/app.codeg/codeg.db` |
+| Codeg | its `conversation` row and the rows that cascade from it, in `~/Library/Application Support/app.codeg/codeg.db` on macOS or `~/.local/share/app.codeg/codeg.db` on Linux |
 
 Paths can be overridden with `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `ANTIGRAVITY_DIR`,
 `QODERCN_CONFIG_DIR`, `CODEG_DB` and `AGENT_SESSIONS_TRASH` (default `~/.agent-sessions-trash`). Operations are logged to

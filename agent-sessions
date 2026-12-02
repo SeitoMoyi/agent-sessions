@@ -37,7 +37,10 @@ CODEX_DIR="${CODEX_HOME:-$HOME/.codex}"
 AG_DIR="${ANTIGRAVITY_DIR:-$HOME/.gemini/antigravity-cli}"
 AG_SUMMARIES="$AG_DIR/conversation_summaries.db"
 QODER_DIR="${QODERCN_CONFIG_DIR:-$HOME/.qoder-cn}"   # same override the qodercn CLI honours
-CODEG_DB="${CODEG_DB:-$HOME/Library/Application Support/app.codeg/codeg.db}"
+case "$(uname -s)" in
+  Darwin) CODEG_DB="${CODEG_DB:-$HOME/Library/Application Support/app.codeg/codeg.db}" ;;
+  *) CODEG_DB="${CODEG_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/app.codeg/codeg.db}" ;;
+esac
 TRASH_DIR="${AGENT_SESSIONS_TRASH:-$HOME/.agent-sessions-trash}"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/agent-sessions"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-sessions"
@@ -68,8 +71,14 @@ fi
 die()  { echo "${R}error:${N} $*" >&2; exit 1; }
 warn() { echo "${Y}warning:${N} $*" >&2; }
 sq()   { sqlite3 -cmd ".timeout 5000" "$@"; }
-# BSD stat/date by absolute path: GNU coreutils earlier in PATH misread -f / -r.
+# BSD and GNU stat use different options for the same metadata fields.
 STAT_BSD="${STAT_BSD:-/usr/bin/stat}"; DATE_BSD="${DATE_BSD:-/bin/date}"
+if [ "$(uname -s)" = Darwin ]; then
+  STAT_CMD=("$STAT_BSD" -f '%m%t%z%t%N')
+else
+  STAT_CMD=(stat -c $'%Y\t%s\t%n')
+fi
+stat_files() { "${STAT_CMD[@]}" "$@"; }
 fdate() { "$DATE_BSD" -r "$1" "+%Y-%m-%d %H:%M" 2>/dev/null || echo "-"; }
 human() { awk -v b="${1:-0}" 'BEGIN{split("B KB MB GB TB",u," "); i=1; while (b>=1000 && i<5) {b/=1000; i++}
                                    if (i==1) printf "%d B", b; else printf "%.1f %s", b, u[i]}'; }
@@ -220,7 +229,7 @@ scan_antigravity() {
     [ -f "$f" ] || continue
     id=${f##*/}; id=${id%.db}
     # total size of the db and its WAL; newest mtime ignoring -shm (readers touch it too)
-    mz=$("$STAT_BSD" -f '%m%t%z%t%N' "$d/$id".db "$d/$id".db-wal 2>/dev/null |
+    mz=$(stat_files "$d/$id".db "$d/$id".db-wal 2>/dev/null |
       awk -F'\t' '{s+=$2} $1>m {m=$1} END{printf "%d\t%d", m, s}')
     title=""
     [[ "$CODEG_TITLED$titled" == *" $id "* ]] || title=$(ag_user_msgs "$id" | head -1)
@@ -276,7 +285,7 @@ scan_qodercn() {
     [ -z "$cwd" ] && cwd=$(awk -F'\t' -v p="$proj" '$3==p && $4!=""{print $4; exit}' "$TMP/qdruns")
     # size of everything the session owns; newest mtime among its files
     mz=$(related_files qodercn "$id" "$path" | tr '\n' '\0' | xargs -0 -I{} find {} -type f -print0 2>/dev/null |
-      xargs -0 "$STAT_BSD" -f '%m%t%z' 2>/dev/null | awk -F'\t' '{s+=$2} $1>m {m=$1} END{printf "%d\t%d", m, s}')
+      xargs -0 "${STAT_CMD[@]}" 2>/dev/null | awk -F'\t' '{s+=$2} $1>m {m=$1} END{printf "%d\t%d", m, s}')
     row qodercn "$id" "${mz%%$TAB*}" "${mz#*$TAB}" "$cwd" "$title" "$path" "$([[ "$active" == *" $id "* ]] && echo '*')"
   done < "$TMP/qdids"
 }
@@ -289,7 +298,7 @@ finish_index() {  # raw index file → stdout
   if [ -n "$paths" ] && command -v lsof >/dev/null; then
     printf '%s\n' "$paths" | tr '\n' '\0' | xargs -0 lsof -Fn 2>/dev/null | sed -n 's/^n//p' | sort -u > "$TMP/open"
   else : > "$TMP/open"; fi
-  awk -F'\t' '$3==""{print $7}' "$raw" | tr '\n' '\0' | xargs -0 "$STAT_BSD" -f '%m%t%z%t%N' 2>/dev/null > "$TMP/stat"
+  awk -F'\t' '$3==""{print $7}' "$raw" | tr '\n' '\0' | xargs -0 "${STAT_CMD[@]}" 2>/dev/null > "$TMP/stat"
   awk -F'\t' -v OFS='\t' '
     function tidy(t) { gsub(/\\[nt]/, " ", t); gsub(/\\"/, "\"", t); gsub(/[\t\r\n ]+/, " ", t); sub(/^ /, "", t); return t }
     FILENAME==ARGV[1] { if ($2 != "") ct[$1]=$2; if ($3 != "") del[$1]=1; next }
@@ -543,7 +552,7 @@ do_delete() {  # stdin: index rows
   fi
   confirm_enter "Remove $(plural "$n" session), $(human "$total")" || { echo "Cancelled"; return 0; }
 
-  pgrep -qf '/codeg.app/Contents/MacOS/codeg$' 2>/dev/null &&
+  pgrep -x codeg >/dev/null 2>&1 &&
     echo "${D}Codeg is running, refresh or restart it to see the change${N}"
   BATCH="$TRASH_DIR/$("$DATE_BSD" +%Y%m%d-%H%M%S)"
   [ $PURGE = 0 ] && mkdir -p "$BATCH"
@@ -644,7 +653,7 @@ cmd_restore() {
   [ -d "$t" ] || die "not found: $t"
   if [ -f "$t/manifest.tsv" ] || [ -f "$t/info.tsv" ]; then restore_entry "$t"; rmdir "$(dirname "$t")" 2>/dev/null
   else for e in "$t"/*/; do [ -d "$e" ] && restore_entry "${e%/}"; done; rmdir "$t" 2>/dev/null; fi
-  pgrep -qf '/codeg.app/Contents/MacOS/codeg$' 2>/dev/null &&
+  pgrep -x codeg >/dev/null 2>&1 &&
     echo "${D}Codeg is running, refresh or restart it to see the change${N}"
   return 0
 }
