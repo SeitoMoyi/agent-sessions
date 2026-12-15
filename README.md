@@ -3,11 +3,12 @@
 A terminal tool for browsing, cleaning up and restoring local coding-agent sessions on macOS and Linux:
 **Claude Code**, **Codex**, **Antigravity** (Google's official `agy`, including sessions
 started through `agy acp`) and **QoderCN** (`qodercn` / `qoderclicn`, including sessions started
-through `--acp`). It also knows about **Codeg**, so it removes
-the matching conversation rows and finds sessions you already deleted in the Codeg UI.
+through `--acp`). It also knows about **Codeg** and **Kettu**, so it removes
+the matching UI records, thread/search rows and scratch folders alongside the agent's own files,
+and finds sessions left dangling after UI removal.
 
-Deleted sessions go to a trash folder, along with SQL backups of their database rows, so you can
-undo any removal with `ags restore`.
+Deleted sessions go to a trash folder, along with SQL/JSON backups of their database and index rows,
+so you can undo any removal with `ags restore`.
 
 ## Install
 
@@ -66,10 +67,13 @@ ags update
 | Antigravity (`agy`) | `~/.gemini/antigravity-cli/conversations/<id>.db{,-wal,-shm}`, `brain/<id>/` and `annotations/<id>.pbtxt`, plus its rows in `conversation_summaries.db` (index and full-text search) |
 | QoderCN (`qodercn`) | `~/.qoder-cn/projects/*/<id>.jsonl` and its side folder (state, subagents), `logs/sessions/*/<id>/`, `tmp/*/<id>/`, `tmp/*/logs/session-<id>.jsonl`, `tmp/*/tool-outputs/session-<id>/` (also for its subagents), `session-env/`, `tasks/`, `file-history/` |
 | Codeg | its `conversation` row and the rows that cascade from it, in `~/Library/Application Support/app.codeg/codeg.db` on macOS or `~/.local/share/app.codeg/codeg.db` on Linux |
+| Kettu | its entry in `state/sessions.json`, its `threads` (plus cascaded `entries`, `blobs`, `outline_titles`, `set_aside`) and `origins` rows in `state/threads.db`, its `source`/`message` rows in `state/search-*.db` (and FTS index via trigger), plus unreferenced `scratch/` folders and `state/prompt-prefixes/<hash>.json`, under `~/Library/Application Support/Kettu` on macOS or `~/.config/Kettu` on Linux |
 
 Paths can be overridden with `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `ANTIGRAVITY_DIR`,
-`QODERCN_CONFIG_DIR`, `CODEG_DB` and `AGENT_SESSIONS_TRASH` (default `~/.agent-sessions-trash`). Operations are logged to
+`QODERCN_CONFIG_DIR`, `CODEG_DB`, `KETTU_DIR` and `AGENT_SESSIONS_TRASH` (default `~/.agent-sessions-trash`). Operations are logged to
 `~/.local/state/agent-sessions/operations.log`.
+
+> Note for Kettu: quit Kettu before running `ags rm` / `ags restore` so Kettu does not overwrite `state/sessions.json` from memory when it exits.
 
 ## License
 

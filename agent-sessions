@@ -1,5 +1,5 @@
 #!/bin/bash
-# agent-sessions (ags) - manage Claude Code / Codex / Antigravity / QoderCN agent sessions, Codeg aware.
+# agent-sessions (ags) - manage Claude Code / Codex / Antigravity / QoderCN agent sessions, Codeg & Kettu aware.
 #
 #   ags [-a AGENT] [-n] [--purge]       pick sessions to remove (Space select, Enter confirm)
 #   ags list [-a AGENT] [-q KEYWORD] [-n COUNT]
@@ -17,14 +17,14 @@
 # <SEL>: number from the last `list` (3), a range (3-7), or a session-ID prefix (>=4 chars)
 # AGENT: claude | codex | antigravity | qodercn (aliases: cc / cx / ag / agy / qoder / qd)
 # -n/--dry-run previews without changing anything (AGS_DRY_RUN=1 works too).
-# Deletions go to a trash dir (files + SQL backup of DB rows); --purge deletes permanently.
+# Deletions go to a trash dir (files + SQL/JSON backup of DB/index rows); --purge deletes permanently.
 #
 # Antigravity = Google's official agent (`agy`, native ACP via `agy acp`), data in
 # ~/.gemini/antigravity-cli. QoderCN = `qodercn` / `qoderclicn` (also via `--acp`), data in
 # ~/.qoder-cn. Override paths with CLAUDE_CONFIG_DIR, CODEX_HOME, ANTIGRAVITY_DIR,
-# QODERCN_CONFIG_DIR, CODEG_DB, AGENT_SESSIONS_TRASH.
+# QODERCN_CONFIG_DIR, CODEG_DB, KETTU_DIR, AGENT_SESSIONS_TRASH.
 set -uo pipefail
-AGS_VERSION="2.1.0"
+AGS_VERSION="2.2.0"
 
 if [[ "$EUID" -eq 0 ]]; then
   echo "Run agent-sessions without sudo; it only changes your own agent sessions." >&2
@@ -38,9 +38,16 @@ AG_DIR="${ANTIGRAVITY_DIR:-$HOME/.gemini/antigravity-cli}"
 AG_SUMMARIES="$AG_DIR/conversation_summaries.db"
 QODER_DIR="${QODERCN_CONFIG_DIR:-$HOME/.qoder-cn}"   # same override the qodercn CLI honours
 case "$(uname -s)" in
-  Darwin) CODEG_DB="${CODEG_DB:-$HOME/Library/Application Support/app.codeg/codeg.db}" ;;
-  *) CODEG_DB="${CODEG_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/app.codeg/codeg.db}" ;;
+  Darwin)
+    CODEG_DB="${CODEG_DB:-$HOME/Library/Application Support/app.codeg/codeg.db}"
+    KETTU_DIR="${KETTU_DIR:-$HOME/Library/Application Support/Kettu}" ;;
+  *)
+    CODEG_DB="${CODEG_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/app.codeg/codeg.db}"
+    KETTU_DIR="${KETTU_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/Kettu}" ;;
 esac
+KETTU_STATE="$KETTU_DIR/state"
+KETTU_SESSIONS="$KETTU_STATE/sessions.json"
+KETTU_THREADS_DB="$KETTU_STATE/threads.db"
 TRASH_DIR="${AGENT_SESSIONS_TRASH:-$HOME/.agent-sessions-trash}"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/agent-sessions"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-sessions"
@@ -95,6 +102,7 @@ confirm_enter() {  # prompt; Enter confirms, anything else cancels; -y skips it
   [ -z "$k" ]
 }
 valid_id() { [[ "$1" =~ ^[A-Za-z0-9_-]+$ ]]; }
+kettu_running() { pgrep -x Kettu >/dev/null 2>&1 || pgrep -f '[k]ettu/app\.asar|[K]ettu\.app/Contents/MacOS' >/dev/null 2>&1; }
 norm_agent() {
   case "${1:-}" in
     ""|all) echo all ;; claude|cc|claude_code) echo claude ;;
@@ -127,6 +135,7 @@ fmt_rows() {
     sub human { my $b = shift || 0; my @u = qw(B KB MB GB TB); my $i = 0;
       while ($b >= 1000 && $i < 4) { $b /= 1000; $i++ } $i ? sprintf("%.1f %s", $b, $u[$i]) : sprintf("%d B", $b) }
     sub proj { my $c = shift; return "(codeg chat)" if $c =~ m{app\.codeg/chat-sessions};
+      return "(kettu scratch)" if $c =~ m{/Kettu/scratch/};
       return "-" if $c eq "" || $c eq "-"; return "~" if $c eq $ENV{HOME};
       $c =~ s{/+$}{}; $c =~ s{.*/}{}; $c }
     my $i = 0;
@@ -146,8 +155,8 @@ fmt_rows() {
 # ---------------------------------------------------------------- scanning
 # index fields: agent id mtime size cwd title path flags
 # Scanners emit only what the session files themselves say; scan() then joins
-# titles/cwds from Codeg and agent metadata ($TMP/meta: id cwd title) in one awk pass.
-CODEG_TITLED=" "   # IDs Codeg already has a title for (skip costly title lookups)
+# titles/cwds from Codeg, Kettu and agent metadata ($TMP/meta: id cwd title) in one awk pass.
+CODEG_TITLED=" "   # IDs Codeg/Kettu already has a title for (skip costly title lookups)
 codeg_map() {
   : > "$TMP/codeg"; CODEG_TITLED=" "
   [ -f "$CODEG_DB" ] || return 0
@@ -156,6 +165,38 @@ codeg_map() {
             case when deleted_at is null then '' else 'D' end
        from conversation where external_id is not null" > "$TMP/codeg" 2>/dev/null || true
   CODEG_TITLED=" $(awk -F'\t' '$2!=""{printf "%s ", $1}' "$TMP/codeg")"
+}
+kettu_map() {
+  : > "$TMP/kettu"
+  [ -f "$KETTU_SESSIONS" ] || return 0
+  local run_json=""
+  kettu_running && [ -f "$KETTU_STATE/running-sessions.json" ] && run_json="$KETTU_STATE/running-sessions.json"
+  perl -MJSON::PP -e '
+    use strict; use warnings;
+    my ($sf, $rf) = @ARGV;
+    sub slurp { open my $fh, "<:raw", shift or return ""; local $/; <$fh> }
+    my %active;
+    if ($rf) {
+      my $rd = eval { JSON::PP->new->utf8->decode(slurp($rf)) };
+      if (ref $rd eq "HASH" && ref $rd->{sessions} eq "ARRAY") {
+        $active{$_->{sessionId}} = 1 for grep { ref $_ eq "HASH" && defined $_->{sessionId} } @{$rd->{sessions}};
+      }
+    }
+    my $d = eval { JSON::PP->new->utf8->decode(slurp($sf)) };
+    exit 0 unless ref $d eq "HASH" && ref $d->{sessions} eq "ARRAY";
+    binmode STDOUT, ":utf8";
+    for my $s (@{$d->{sessions}}) {
+      next unless ref $s eq "HASH";
+      my $aid = $s->{acpSessionId}; next unless defined $aid && $aid ne "";
+      my $kid = $s->{id} // "";
+      my $t = $s->{title} // ""; $t =~ tr/\t\r\n/   /;
+      my $fl = "";
+      $fl .= "*" if $kid ne "" && $active{$kid};
+      $fl .= "A" if $s->{archived} || $s->{archivedAt};
+      print "$aid\t$t\t$fl\n";
+    }
+  ' "$KETTU_SESSIONS" "$run_json" > "$TMP/kettu" 2>/dev/null || true
+  CODEG_TITLED="$CODEG_TITLED$(awk -F'\t' '$2!=""{printf "%s ", $1}' "$TMP/kettu")"
 }
 row() { printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$@"; }
 
@@ -302,26 +343,28 @@ finish_index() {  # raw index file → stdout
   awk -F'\t' -v OFS='\t' '
     function tidy(t) { gsub(/\\[nt]/, " ", t); gsub(/\\"/, "\"", t); gsub(/[\t\r\n ]+/, " ", t); sub(/^ /, "", t); return t }
     FILENAME==ARGV[1] { if ($2 != "") ct[$1]=$2; if ($3 != "") del[$1]=1; next }
-    FILENAME==ARGV[2] { if ($2 != "" && !($1 in mc)) mc[$1]=$2; if ($3 != "" && !($1 in mt)) mt[$1]=$3; next }
-    FILENAME==ARGV[3] { open[$0]=1; next }
-    FILENAME==ARGV[4] { p=$0; sub(/^[^\t]*\t[^\t]*\t/, "", p); smt[p]=$1; ssz[p]=$2; next }
+    FILENAME==ARGV[2] { if ($2 != "") kt[$1]=$2; if ($3 != "") kf[$1]=kf[$1] $3; next }
+    FILENAME==ARGV[3] { if ($2 != "" && !($1 in mc)) mc[$1]=$2; if ($3 != "" && !($1 in mt)) mt[$1]=$3; next }
+    FILENAME==ARGV[4] { open[$0]=1; next }
+    FILENAME==ARGV[5] { p=$0; sub(/^[^\t]*\t[^\t]*\t/, "", p); smt[p]=$1; ssz[p]=$2; next }
     $2 !~ /^[A-Za-z0-9_-]+$/ { next }
     {
       if ($3 == "") { $3=smt[$7]+0; $4=ssz[$7]+0 }
-      if ($2 in ct) $6=ct[$2]; else if ($6 == "" && ($2 in mt)) $6=mt[$2]
+      if ($2 in ct) $6=ct[$2]; else if ($2 in kt) $6=kt[$2]; else if ($6 == "" && ($2 in mt)) $6=mt[$2]
       if ($2 in mc) $5=mc[$2]
       if ($6 == "" && ($1 == "antigravity" || $1 == "qodercn")) $6="(untitled)"
       $6=tidy($6)
-      if (($7 in open) && $8 !~ /\*/) $8="*" $8
+      if ((($7 in open) || (($2 in kf) && kf[$2] ~ /\*/)) && $8 !~ /\*/) $8="*" $8
+      if (($2 in kf) && kf[$2] ~ /A/ && $8 !~ /A/) $8=$8 "A"
       if ($2 in del) $8=$8 "D"
       for (i=1; i<=7; i++) if ($i == "") $i="-"
       print
-    }' "$TMP/codeg" "$TMP/meta" "$TMP/open" "$TMP/stat" "$raw"
+    }' "$TMP/codeg" "$TMP/kettu" "$TMP/meta" "$TMP/open" "$TMP/stat" "$raw"
 }
 
 scan() {  # $1 = agent filter
   local a; a=$(norm_agent "${1:-all}")
-  codeg_map; : > "$TMP/meta"
+  codeg_map; kettu_map; : > "$TMP/meta"
   { [ "$a" = all ] || [ "$a" = claude ]      && scan_claude
     [ "$a" = all ] || [ "$a" = codex ]       && scan_codex
     [ "$a" = all ] || [ "$a" = antigravity ] && scan_antigravity
@@ -331,7 +374,7 @@ scan() {  # $1 = agent filter
 }
 
 # ---------------------------------------------------------------- display
-FLAGS_HELP="flags: * running (protected)  D deleted in Codeg UI  A Codex archived"
+FLAGS_HELP="flags: * running (protected)  D deleted in Codeg UI  A archived (Codex/Kettu)"
 print_table() {  # stdin: index; also writes LAST
   local tw
   cat > "$LAST"
@@ -390,6 +433,24 @@ cmd_show() {
     echo "  Files:"; related_files "$agent" "$id" "$path" | sed 's/^/    /'
     if [ -f "$CODEG_DB" ]; then
       sq -readonly "$CODEG_DB" "select '  Codeg: #'||id||' '||coalesce(title,'')||' ['||status||']'||case when deleted_at is null then '' else ' (deleted)' end from conversation where external_id='$id'" 2>/dev/null
+    fi
+    if [ -f "$KETTU_SESSIONS" ]; then
+      perl -MJSON::PP -e '
+        use strict; use warnings;
+        my ($sf, $aid) = @ARGV;
+        open my $fh, "<:raw", $sf or exit 0; local $/; my $d = eval { JSON::PP->new->utf8->decode(<$fh>) };
+        exit 0 unless ref $d eq "HASH" && ref $d->{sessions} eq "ARRAY";
+        binmode STDOUT, ":utf8";
+        for my $s (@{$d->{sessions}}) {
+          next unless ref $s eq "HASH" && defined $s->{acpSessionId} && $s->{acpSessionId} eq $aid;
+          my $kid = substr($s->{id} // "", 0, 8);
+          my $t = $s->{title} // ""; $t =~ tr/\t\r\n/   /;
+          my $ex = "";
+          $ex .= " (scratch)" if $s->{scratch};
+          $ex .= " [archived]" if $s->{archived} || $s->{archivedAt};
+          print "  Kettu: $kid  $t$ex\n";
+        }
+      ' "$KETTU_SESSIONS" "$id" 2>/dev/null
     fi
     echo "  First user messages:"
     case $agent in
@@ -464,11 +525,117 @@ rm_rows() {  # db table where
   sq "$db" "PRAGMA foreign_keys=ON; delete from \"$t\" where $w;"
 }
 
+kettu_ids() {  # agent id → unique valid Kettu session IDs (one per line)
+  local id=$1
+  {
+    if [ -f "$KETTU_SESSIONS" ]; then
+      perl -MJSON::PP -e '
+        use strict; use warnings;
+        my ($sf, $aid) = @ARGV;
+        open my $fh, "<:raw", $sf or exit 0; local $/; my $d = eval { JSON::PP->new->utf8->decode(<$fh>) };
+        exit 0 unless ref $d eq "HASH" && ref $d->{sessions} eq "ARRAY";
+        for my $s (@{$d->{sessions}}) {
+          next unless ref $s eq "HASH" && defined $s->{acpSessionId} && $s->{acpSessionId} eq $aid;
+          print "$s->{id}\n" if defined $s->{id} && $s->{id} ne "";
+        }
+      ' "$KETTU_SESSIONS" "$id" 2>/dev/null || true
+    fi
+    if [ -f "$KETTU_THREADS_DB" ]; then
+      sq -readonly "$KETTU_THREADS_DB" "select session_id from threads where acp_session_id='$id'" 2>/dev/null || true
+    fi
+  } | awk '/^[A-Za-z0-9_-]+$/ && !seen[$0]++'
+}
+
+delete_kettu() {  # agent id → remove matching Kettu session entries, thread/search rows, and unreferenced scratch/prefix files
+  local id=$1 kids kid sdb p
+  kids=$(kettu_ids "$id")
+  if [ -f "$KETTU_SESSIONS" ]; then
+    local backup=""
+    if [ $PURGE = 0 ]; then
+      SEQ=$((SEQ+1))
+      backup="$ENTRY/k$SEQ"
+    fi
+    perl -MJSON::PP -e '
+      use strict; use warnings;
+      my ($sf, $aid, $backup, $kettu_dir, $state_dir) = @ARGV;
+      open my $fh, "<:raw", $sf or exit 0; local $/; my $raw = <$fh>; close $fh;
+      my $d = eval { JSON::PP->new->utf8->decode($raw) };
+      exit 0 unless ref $d eq "HASH" && ref $d->{sessions} eq "ARRAY";
+      my (@keep, @rem);
+      for my $s (@{$d->{sessions}}) {
+        if (ref $s eq "HASH" && defined $s->{acpSessionId} && $s->{acpSessionId} eq $aid) {
+          push @rem, $s;
+        } else {
+          push @keep, $s;
+        }
+      }
+      exit 0 unless @rem;
+      if ($backup ne "") {
+        open my $bf, ">:raw", $backup or die "backup $backup: $!";
+        print $bf JSON::PP->new->utf8->encode(\@rem);
+        close $bf;
+      }
+      $d->{sessions} = \@keep;
+      my $tmp = "$sf.ags.$$";
+      open my $of, ">:raw", $tmp or die "write $tmp: $!";
+      print $of JSON::PP->new->utf8->encode($d);
+      close $of;
+      rename $tmp, $sf or die "rename $tmp: $!";
+      my (%used_proj, %used_hash);
+      for my $s (@keep) {
+        next unless ref $s eq "HASH";
+        $used_proj{$s->{projectPath}} = 1 if defined $s->{projectPath};
+        $used_hash{$s->{promptPrefixRef}{hash}} = 1
+          if ref $s->{promptPrefixRef} eq "HASH" && defined $s->{promptPrefixRef}{hash};
+      }
+      my $scratch_root = "$kettu_dir/scratch/";
+      for my $s (@rem) {
+        if ($s->{scratch} && defined $s->{projectPath} && index($s->{projectPath}, $scratch_root) == 0
+            && !$used_proj{$s->{projectPath}}) {
+          print "PATH\t$s->{projectPath}\n";
+        }
+        if (ref $s->{promptPrefixRef} eq "HASH" && defined $s->{promptPrefixRef}{hash}) {
+          my $h = $s->{promptPrefixRef}{hash};
+          if ($h =~ /^[A-Za-z0-9_-]+$/ && !$used_hash{$h}) {
+            print "PATH\t$state_dir/prompt-prefixes/$h.json\n";
+          }
+        }
+      }
+      print "REMOVED\t1\n";
+    ' "$KETTU_SESSIONS" "$id" "$backup" "$KETTU_DIR" "$KETTU_STATE" > "$TMP/kettu_del" 2>/dev/null || true
+    if grep -q '^REMOVED' "$TMP/kettu_del" 2>/dev/null; then
+      if [ $PURGE = 0 ] && [ -s "$backup" ]; then
+        rec kettu "k$SEQ" "$KETTU_SESSIONS"
+        oplog TRASHED "$KETTU_SESSIONS ($id)" "$(basename "$BATCH")"
+      else
+        oplog REMOVED "$KETTU_SESSIONS ($id)" "purged"
+      fi
+      while IFS="$TAB" read -r _ p; do
+        [ -n "$p" ] && rm_path "$p"
+      done < <(grep '^PATH' "$TMP/kettu_del")
+    fi
+  fi
+  [ -n "$kids" ] || return 0
+  while IFS= read -r kid; do
+    [ -n "$kid" ] && valid_id "$kid" || continue
+    if [ -f "$KETTU_THREADS_DB" ]; then
+      rm_rows "$KETTU_THREADS_DB" threads "session_id='$kid'"
+      rm_rows "$KETTU_THREADS_DB" origins "session_id='$kid'"
+    fi
+    for sdb in "$KETTU_STATE"/search-*.db; do
+      [ -f "$sdb" ] || continue
+      rm_rows "$sdb" source "session_id='$kid'"
+      rm_rows "$sdb" message "session_id='$kid'"
+    done
+  done <<< "$kids"
+}
+
 delete_one() {  # agent id path
   local agent=$1 id=$2 path=$3 db t col p cids=""
   valid_id "$id" || { warn "skipping invalid ID: $id"; return; }
   [ -f "$CODEG_DB" ] && cids=$(sq "$CODEG_DB" "select group_concat(id) from conversation where external_id='$id'")
   [ -n "$cids" ] && rm_rows "$CODEG_DB" conversation "id in ($cids)"
+  delete_kettu "$id"
 
   case $agent in
     claude)
@@ -510,6 +677,25 @@ backup_codeg_cascade() {  # id
     sq "$CODEG_DB" ".mode insert \"$t\"" "select * from \"$t\" where \"$col\" in ($cids)" | sed 's/^INSERT INTO/INSERT OR REPLACE INTO/' > "$ENTRY/c$SEQ"
     printf 'sql\tc%s\t%s\n' "$SEQ" "$CODEG_DB" >> "$ENTRY/manifest.tsv.after"
   done < "$TMP/fk"
+}
+
+# back up rows that ON DELETE CASCADE will remove along with the Kettu thread
+backup_kettu_cascade() {  # agent id
+  [ $PURGE = 0 ] && [ -f "$KETTU_THREADS_DB" ] || return 0
+  local kids kid t col n; kids=$(kettu_ids "$1")
+  [ -n "$kids" ] || return 0
+  sq -readonly "$KETTU_THREADS_DB" "select m.name||'$TAB'||f.\"from\" from sqlite_master m, pragma_foreign_key_list(m.name) f
+                  where m.type='table' and f.\"table\"='threads' and f.on_delete='CASCADE'" > "$TMP/kfk" 2>/dev/null || return 0
+  while IFS= read -r kid; do
+    [ -n "$kid" ] && valid_id "$kid" || continue
+    while IFS="$TAB" read -r t col; do
+      n=$(sq -readonly "$KETTU_THREADS_DB" "select count(*) from \"$t\" where \"$col\"='$kid'" 2>/dev/null) || continue
+      [ "${n:-0}" -gt 0 ] || continue
+      SEQ=$((SEQ+1))
+      sq -readonly "$KETTU_THREADS_DB" ".mode insert \"$t\"" "select * from \"$t\" where \"$col\"='$kid'" | sed 's/^INSERT INTO/INSERT OR REPLACE INTO/' > "$ENTRY/c$SEQ"
+      printf 'sql\tc%s\t%s\n' "$SEQ" "$KETTU_THREADS_DB" >> "$ENTRY/manifest.tsv.after"
+    done < "$TMP/kfk"
+  done <<< "$kids"
 }
 
 session_lines() {  # stdin index → "  ✓ agent id title · size" lines; $1 = icon
@@ -554,6 +740,8 @@ do_delete() {  # stdin: index rows
 
   pgrep -x codeg >/dev/null 2>&1 &&
     echo "${D}Codeg is running, refresh or restart it to see the change${N}"
+  kettu_running &&
+    echo "${Y}warning:${N} Kettu is running — quit Kettu first or it may overwrite sessions.json on exit"
   BATCH="$TRASH_DIR/$("$DATE_BSD" +%Y%m%d-%H%M%S)"
   [ $PURGE = 0 ] && mkdir -p "$BATCH"
   while IFS="$TAB" read -r agent id mt size cwd title path fl; do
@@ -561,6 +749,7 @@ do_delete() {  # stdin: index rows
       ENTRY="$BATCH/$agent-$id"; mkdir -p "$ENTRY"; SEQ=100
       printf '%s\t%s\t%s\n' "$agent" "$id" "$title" > "$ENTRY/info.tsv"
       backup_codeg_cascade "$id"
+      backup_kettu_cascade "$id"
     fi
     delete_one "$agent" "$id" "$path" </dev/null
     [ -f "$ENTRY/manifest.tsv.after" ] && { cat "$ENTRY/manifest.tsv.after" >> "$ENTRY/manifest.tsv"; rm "$ENTRY/manifest.tsv.after"; }
@@ -605,13 +794,33 @@ cmd_orphans() {
   awk -F'\t' '$8 ~ /D/' "$TMP/all" > "$TMP/o"
   if [ -s "$TMP/o" ]; then echo "Sessions deleted in Codeg whose files still exist:"; do_delete < "$TMP/o"
   else echo "No leftover deleted sessions ${G}✓${N}"; fi
-  [ -f "$CODEG_DB" ] || return 0
   cut -f2 "$TMP/all" | sort -u > "$TMP/ids"
-  sq -readonly -separator "$TAB" "$CODEG_DB" "select id, external_id, agent_type, coalesce(title,'') from conversation where external_id is not null and deleted_at is null" \
-    | awk -F'\t' 'FILENAME==ARGV[1]{h[$1]=1;next} !($2 in h)' "$TMP/ids" - > "$TMP/dangling"
-  if [ -s "$TMP/dangling" ]; then
-    echo; echo "These Codeg conversations have no source files anymore (info only; delete them in Codeg):"
-    awk -F'\t' '{printf "  #%-4s %-12s %s  %s\n",$1,$3,substr($2,1,8),$4}' "$TMP/dangling"
+  if [ -f "$CODEG_DB" ]; then
+    sq -readonly -separator "$TAB" "$CODEG_DB" "select id, external_id, agent_type, coalesce(title,'') from conversation where external_id is not null and deleted_at is null" \
+      | awk -F'\t' 'FILENAME==ARGV[1]{h[$1]=1;next} !($2 in h)' "$TMP/ids" - > "$TMP/dangling"
+    if [ -s "$TMP/dangling" ]; then
+      echo; echo "These Codeg conversations have no source files anymore (info only; delete them in Codeg):"
+      awk -F'\t' '{printf "  #%-4s %-12s %s  %s\n",$1,$3,substr($2,1,8),$4}' "$TMP/dangling"
+    fi
+  fi
+  if [ -f "$KETTU_SESSIONS" ]; then
+    perl -MJSON::PP -e '
+      use strict; use warnings;
+      my ($sf) = @ARGV;
+      open my $fh, "<:raw", $sf or exit 0; local $/; my $d = eval { JSON::PP->new->utf8->decode(<$fh>) };
+      exit 0 unless ref $d eq "HASH" && ref $d->{sessions} eq "ARRAY";
+      binmode STDOUT, ":utf8";
+      for my $s (@{$d->{sessions}}) {
+        next unless ref $s eq "HASH" && defined $s->{acpSessionId} && $s->{acpSessionId} ne "";
+        my $t = $s->{title} // ""; $t =~ tr/\t\r\n/   /;
+        print join("\t", substr($s->{id} // "", 0, 8), $s->{acpSessionId}, $s->{agentId} // "-", $t), "\n";
+      }
+    ' "$KETTU_SESSIONS" 2>/dev/null \
+      | awk -F'\t' 'FILENAME==ARGV[1]{h[$1]=1;next} !($2 in h)' "$TMP/ids" - > "$TMP/kdangling"
+    if [ -s "$TMP/kdangling" ]; then
+      echo; echo "These Kettu sessions have no source files anymore (info only; archive and delete them in Kettu):"
+      awk -F'\t' '{printf "  %-8s %-12s %s  %s\n",$1,$3,substr($2,1,8),$4}' "$TMP/kdangling"
+    fi
   fi
 }
 
@@ -631,13 +840,34 @@ cmd_trash() {
 restore_entry() {
   local e=$1 kind name target
   [ -f "$e/manifest.tsv" ] || { warn "$e has no manifest"; return; }
-  # order: files, lines, main rows (s*), then cascade rows (c*)
-  awk -F'\t' '{k=substr($2,1,1); o=(k=="f"?0:k=="l"?1:k=="s"?2:3); print o"\t"$0}' "$e/manifest.tsv" | sort -t"$TAB" -k1,1n -k3,3 | cut -f2- |
+  # order: files, lines/kettu json, main rows (s*), then cascade rows (c*)
+  awk -F'\t' '{k=substr($2,1,1); o=(k=="f"?0:(k=="l"||k=="k")?1:k=="s"?2:3); print o"\t"$0}' "$e/manifest.tsv" | sort -t"$TAB" -k1,1n -k3,3 | cut -f2- |
   while IFS="$TAB" read -r kind name target; do
     case $kind in
       file)  if [ -e "$target" ]; then warn "already exists, skipping: $target"
              else mkdir -p "$(dirname "$target")" && mv "$e/$name" "$target"; fi ;;
       lines) cat "$e/$name" >> "$target" ;;
+      kettu) perl -MJSON::PP -e '
+               use strict; use warnings;
+               my ($bf, $sf) = @ARGV;
+               open my $fh, "<:raw", $bf or die "read $bf: $!"; local $/;
+               my $rem = JSON::PP->new->utf8->decode(<$fh>); close $fh;
+               my $d = { version => 1, sessions => [] };
+               if (-f $sf) {
+                 open my $sfh, "<:raw", $sf or die "read $sf: $!";
+                 my $cur = eval { JSON::PP->new->utf8->decode(<$sfh>) }; close $sfh;
+                 $d = $cur if ref $cur eq "HASH" && ref $cur->{sessions} eq "ARRAY";
+               }
+               my %have = map { $_->{id} => 1 } grep { ref $_ eq "HASH" && defined $_->{id} } @{$d->{sessions}};
+               for my $s (@$rem) {
+                 next unless ref $s eq "HASH";
+                 push @{$d->{sessions}}, $s unless defined $s->{id} && $have{$s->{id}};
+               }
+               my $tmp = "$sf.ags.$$";
+               open my $of, ">:raw", $tmp or die "write $tmp: $!";
+               print $of JSON::PP->new->utf8->encode($d); close $of;
+               rename $tmp, $sf or die "rename $tmp: $!";
+             ' "$e/$name" "$target" || warn "Kettu restore failed: $e/$name" ;;
       sql)   sq "$target" < "$e/$name" || warn "SQL restore failed: $e/$name" ;;
     esac
   done
@@ -655,6 +885,8 @@ cmd_restore() {
   else for e in "$t"/*/; do [ -d "$e" ] && restore_entry "${e%/}"; done; rmdir "$t" 2>/dev/null; fi
   pgrep -x codeg >/dev/null 2>&1 &&
     echo "${D}Codeg is running, refresh or restart it to see the change${N}"
+  kettu_running &&
+    echo "${Y}warning:${N} Kettu is running — quit Kettu first or it may overwrite sessions.json on exit"
   return 0
 }
 
