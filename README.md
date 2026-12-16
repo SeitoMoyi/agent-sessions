@@ -5,7 +5,8 @@ A terminal tool for browsing, cleaning up and restoring local coding-agent sessi
 started through `agy acp`) and **QoderCN** (`qodercn` / `qoderclicn`, including sessions started
 through `--acp`). It also knows about **Codeg** and **Kettu**, so it removes
 the matching UI records, thread/search rows and scratch folders alongside the agent's own files,
-and finds sessions left dangling after UI removal.
+and about **Zeron**, whose deleted chats leave files behind. It finds sessions left dangling after
+UI removal in all three.
 
 Deleted sessions go to a trash folder, along with SQL/JSON backups of their database and index rows,
 so you can undo any removal with `ags restore`.
@@ -43,7 +44,7 @@ ags list [-a AGENT] [-q KEYWORD] [-n COUNT]
 ags show <SEL>
 ags rm <SEL...> [-y] [-n] [--purge] [--force]
 ags prune --days N [-a AGENT]
-ags orphans              # sessions deleted in Codeg whose files remain
+ags orphans              # sessions deleted in Codeg/Zeron whose files remain
 ags trash                # list the trash
 ags restore <BATCH|BATCH/ENTRY>
 ags empty-trash
@@ -68,12 +69,16 @@ ags update
 | QoderCN (`qodercn`) | `~/.qoder-cn/projects/*/<id>.jsonl` and its side folder (state, subagents), `logs/sessions/*/<id>/`, `tmp/*/<id>/`, `tmp/*/logs/session-<id>.jsonl`, `tmp/*/tool-outputs/session-<id>/` (also for its subagents), `session-env/`, `tasks/`, `file-history/` |
 | Codeg | its `conversation` row and the rows that cascade from it, in `~/Library/Application Support/app.codeg/codeg.db` on macOS or `~/.local/share/app.codeg/codeg.db` on Linux |
 | Kettu | its entry in `state/sessions.json`, its `threads` (plus cascaded `entries`, `blobs`, `outline_titles`, `set_aside`) and `origins` rows in `state/threads.db`, its `source`/`message` rows in `state/search-*.db` (and FTS index via trigger), plus unreferenced `scratch/` folders and `state/prompt-prefixes/<hash>.json`, under `~/Library/Application Support/Kettu` on macOS or `~/.config/Kettu` on Linux |
+| Zeron | for chats already deleted in Zeron: `journals/<chat>.*` in each profile and the chat's `scratch/` folder, under `~/.zeron`. Existing chats, the synced registry and git worktrees are never touched |
 
 Paths can be overridden with `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `ANTIGRAVITY_DIR`,
-`QODERCN_CONFIG_DIR`, `CODEG_DB`, `KETTU_DIR` and `AGENT_SESSIONS_TRASH` (default `~/.agent-sessions-trash`). Operations are logged to
+`QODERCN_CONFIG_DIR`, `CODEG_DB`, `KETTU_DIR`, `ZERON_DATA_DIR` and `AGENT_SESSIONS_TRASH` (default `~/.agent-sessions-trash`). Operations are logged to
 `~/.local/state/agent-sessions/operations.log`.
 
 > Note for Kettu: quit Kettu before running `ags rm` / `ags restore` so Kettu does not overwrite `state/sessions.json` from memory when it exits.
+
+> Note for Zeron: its chat list syncs between devices, so `ags` only reads it. Removing a session whose chat still
+> exists leaves the chat in Zeron; delete it there as well. `ags orphans` then cleans up what Zeron leaves behind.
 
 ## License
 

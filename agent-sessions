@@ -1,12 +1,12 @@
 #!/bin/bash
-# agent-sessions (ags) - manage Claude Code / Codex / Antigravity / QoderCN agent sessions, Codeg & Kettu aware.
+# agent-sessions (ags) - manage Claude Code / Codex / Antigravity / QoderCN agent sessions, Codeg, Kettu & Zeron aware.
 #
 #   ags [-a AGENT] [-n] [--purge]       pick sessions to remove (Space select, Enter confirm)
 #   ags list [-a AGENT] [-q KEYWORD] [-n COUNT]
 #   ags show <SEL>
 #   ags rm <SEL...> [-y] [-n] [--purge] [--force]
 #   ags prune --days N [-a AGENT] [-y] [-n] [--purge]
-#   ags orphans [-y] [-n] [--purge]     clean sessions deleted in Codeg UI whose files remain
+#   ags orphans [-y] [-n] [--purge]     clean sessions deleted in Codeg/Zeron whose files remain
 #   ags trash                           list the session trash
 #   ags restore <BATCH|BATCH/ENTRY>     restore from the session trash
 #   ags empty-trash [-y]
@@ -22,9 +22,12 @@
 # Antigravity = Google's official agent (`agy`, native ACP via `agy acp`), data in
 # ~/.gemini/antigravity-cli. QoderCN = `qodercn` / `qoderclicn` (also via `--acp`), data in
 # ~/.qoder-cn. Override paths with CLAUDE_CONFIG_DIR, CODEX_HOME, ANTIGRAVITY_DIR,
-# QODERCN_CONFIG_DIR, CODEG_DB, KETTU_DIR, AGENT_SESSIONS_TRASH.
+# QODERCN_CONFIG_DIR, CODEG_DB, KETTU_DIR, ZERON_DATA_DIR, AGENT_SESSIONS_TRASH.
+#
+# Zeron chats are read from its registry, which syncs between devices, so ags never edits it: it
+# cleans up what a chat deleted in Zeron leaves behind and leaves existing chats alone.
 set -uo pipefail
-AGS_VERSION="2.2.0"
+AGS_VERSION="2.3.0"
 
 if [[ "$EUID" -eq 0 ]]; then
   echo "Run agent-sessions without sudo; it only changes your own agent sessions." >&2
@@ -48,6 +51,7 @@ esac
 KETTU_STATE="$KETTU_DIR/state"
 KETTU_SESSIONS="$KETTU_STATE/sessions.json"
 KETTU_THREADS_DB="$KETTU_STATE/threads.db"
+ZERON_DIR="${ZERON_DATA_DIR:-$HOME/.zeron}"; ZERON_DIR="${ZERON_DIR%/}"   # same override Zeron honours
 TRASH_DIR="${AGENT_SESSIONS_TRASH:-$HOME/.agent-sessions-trash}"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/agent-sessions"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-sessions"
@@ -121,7 +125,7 @@ fmt_rows() {
     no warnings;
     my ($mode, $tw) = @ARGV;
     my $col = $ENV{AGS_COLOR};
-    my %ac = (claude => "\e[36m", codex => "\e[32m", antigravity => "\e[33m", qodercn => "\e[35m");
+    my %ac = (claude => "\e[36m", codex => "\e[32m", antigravity => "\e[33m", qodercn => "\e[35m", zeron => "\e[34m");
     my ($red, $off) = $col ? ("\e[31m", "\e[0m") : ("", "");
     sub cw { my $c = shift; return 0 if $c =~ /[\p{Mn}\p{Me}\x{200B}-\x{200F}]/;
              return ($c =~ /[\p{Ea=W}\p{Ea=F}]/) ? 2 : 1 }
@@ -136,6 +140,7 @@ fmt_rows() {
       while ($b >= 1000 && $i < 4) { $b /= 1000; $i++ } $i ? sprintf("%.1f %s", $b, $u[$i]) : sprintf("%d B", $b) }
     sub proj { my $c = shift; return "(codeg chat)" if $c =~ m{app\.codeg/chat-sessions};
       return "(kettu scratch)" if $c =~ m{/Kettu/scratch/};
+      return "(zeron scratch)" if $c =~ m{/\.zeron/scratch/};
       return "-" if $c eq "" || $c eq "-"; return "~" if $c eq $ENV{HOME};
       $c =~ s{/+$}{}; $c =~ s{.*/}{}; $c }
     my $i = 0;
@@ -155,8 +160,8 @@ fmt_rows() {
 # ---------------------------------------------------------------- scanning
 # index fields: agent id mtime size cwd title path flags
 # Scanners emit only what the session files themselves say; scan() then joins
-# titles/cwds from Codeg, Kettu and agent metadata ($TMP/meta: id cwd title) in one awk pass.
-CODEG_TITLED=" "   # IDs Codeg/Kettu already has a title for (skip costly title lookups)
+# titles/cwds from Codeg, Kettu, Zeron and agent metadata ($TMP/meta: id cwd title) in one awk pass.
+CODEG_TITLED=" "   # IDs Codeg/Kettu/Zeron already has a title for (skip costly title lookups)
 codeg_map() {
   : > "$TMP/codeg"; CODEG_TITLED=" "
   [ -f "$CODEG_DB" ] || return 0
@@ -197,6 +202,119 @@ kettu_map() {
     }
   ' "$KETTU_SESSIONS" "$run_json" > "$TMP/kettu" 2>/dev/null || true
   CODEG_TITLED="$CODEG_TITLED$(awk -F'\t' '$2!=""{printf "%s ", $1}' "$TMP/kettu")"
+}
+# Zeron keeps one data dir per profile (profiles/<name>, orgs/<org>/<user>):
+#   docs.sqlite3             "registry1" in snapshots is JSON rows (chats, sessions, ...); row_deltas
+#                            with the same base_saved_at follow it, and each record carries the
+#                            writes the server has not acknowledged yet ("pending")
+#   journals/<chat>.jsonl    event log naming every agent session the chat ran (also .tool-policy, ...)
+# scratch/<date>-<chat>/     working folder of a chat without a project
+# Deleting a chat blanks its registry row but leaves the journal, scratch folder and agent session.
+# → $TMP/zchats: chat_id session_id state(live|deleted|unknown) flags harness here(1 = this device) cwd title
+#   $TMP/zeron:  session_id title flags (D only when no remaining chat uses the session)
+zeron_map() {
+  : > "$TMP/zeron"; : > "$TMP/zchats"
+  [ -d "$ZERON_DIR" ] || return 0
+  local d pid="" up=""
+  for d in "$ZERON_DIR"/profiles/* "$ZERON_DIR"/orgs/*/*; do
+    [ -f "$d/docs.sqlite3" ] || continue
+    printf 'P\t%s\n' "$d"
+    sq -readonly -separator "$TAB" "$d/docs.sqlite3" \
+      "select 'R', cast(bytes as text) from snapshots where doc_id='registry1'" 2>/dev/null
+    sq -readonly -separator "$TAB" "$d/docs.sqlite3" \
+      "select 'R', cast(d.bytes as text) from row_deltas d join snapshots s
+         on s.doc_id=d.doc_id and s.saved_at=d.base_saved_at where d.doc_id='registry1' order by d.ordinal" 2>/dev/null
+  done > "$TMP/zreg"
+  [ -f "$ZERON_DIR/engine.lock" ] && pid=$(tr -cd '0-9' < "$ZERON_DIR/engine.lock")
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && up=1
+  perl -MJSON::PP -e '
+    use strict; use warnings;
+    my ($reg, $root, $up) = @ARGV;
+    my $js = JSON::PP->new->utf8;
+    my $dev = ""; if (open my $fh, "<", "$root/device-id") { $dev = <$fh> // ""; $dev =~ s/\s+//g }
+    my (%chat, %sid, $dir, $rows, $pend);
+    my $flush = sub {
+      return unless defined $dir;
+      for my $o (map { @{$_->{ops} || []} } @{$pend || []}) {
+        my $r = $rows->{$o->{kind}}{$o->{id}} ||= { fields => {} };
+        if ($o->{op} =~ /^(?:delete|remove)/) { $r->{deleted} = 1; next }
+        $r->{fields} = { %{$r->{fields} || {}}, %{$o->{set} || {}} } unless $r->{deleted};
+      }
+      for my $id (keys %{$rows->{chats} || {}}) {
+        my $r = $rows->{chats}{$id}; my $c = $chat{$id} ||= { state => "deleted" };
+        next if $r->{deleted};                       # a chat still present in any profile is live
+        my $f = $r->{fields} || {}; my $s = $rows->{sessions}{$id}; $s = $s ? $s->{fields} || {} : {};
+        $c->{state} = "live"; $c->{title} = $f->{title} if defined $f->{title};
+        $c->{here} = 1 if ($f->{deviceId} // "") eq $dev;
+        $c->{arch} = 1 if $f->{archived};
+        $c->{cwd} = $f->{harnessSessionCwd} // $f->{cwd} // "";
+        $c->{cwd} =~ s/^~(?=\/|$)/$ENV{HOME}/;
+        $c->{run} = 1 if $up && (($s->{status} // "idle") !~ /^(?:idle|completed|errored|interrupted)$/
+          || $s->{runningSubagents} || @{$s->{backgroundTasks} || []} || $s->{blockedOnWait});
+        $sid{$id}{$f->{harnessSessionId}} = $f->{harnessSessionHarness} // "-" if $f->{harnessSessionId};
+      }
+      opendir my $dh, "$dir/journals" or return;
+      for my $n (readdir $dh) {
+        my ($id) = $n =~ /^([A-Za-z0-9_-]+)\.jsonl$/ or next;
+        my $c = $chat{$id} ||= { state => "unknown" };
+        open my $fh, "<:raw", "$dir/journals/$n" or next;
+        while (my $l = <$fh>) {
+          next unless $l =~ /^\{"seq":\d+,"event":\{"type":"sessionStarted"/;
+          my $e = eval { $js->decode($l)->{event} } or next;
+          $sid{$id}{$e->{sessionId}} = $e->{harness} // "-" if $e->{sessionId};
+          $c->{cwd} = $e->{cwd} if !length($c->{cwd} // "");
+        }
+      }
+    };
+    open my $in, "<:raw", $reg or exit 0;
+    while (my $l = <$in>) { chomp $l;
+      my ($k, $v) = split /\t/, $l, 2;
+      if ($k eq "P") { $flush->(); ($dir, $rows, $pend) = ($v, {}, []); next }
+      my $d = eval { $js->decode($v) }; next unless ref $d eq "HASH";
+      $rows->{$_->{kind}}{$_->{id}} = $_ for @{$d->{rows} || []};
+      $pend = $d->{pending};
+    }
+    $flush->();
+    binmode STDOUT, ":utf8";
+    for my $id (sort keys %chat) {
+      next unless $id =~ /^[A-Za-z0-9_-]+$/;
+      my $c = $chat{$id}; my %h = %{$sid{$id} || {}}; %h = ("-" => "-") unless %h;
+      for my $s (sort keys %h) {
+        my @f = ($id, $s, $c->{state}, ($c->{run} ? "*" : "") . ($c->{arch} ? "A" : ""), $h{$s}, $c->{here} ? 1 : 0, $c->{cwd} // "", $c->{title} // "");
+        tr/\t\r\n/   / for @f; print join("\t", @f), "\n";
+      }
+    }
+  ' "$TMP/zreg" "$ZERON_DIR" "$up" > "$TMP/zchats" 2>/dev/null || true
+  awk -F'\t' -v OFS='\t' '$2=="-"{next} {seen[$2]=1}
+    $3=="live"{live[$2]=1; if ($8!="") t[$2]=$8; f[$2]=f[$2] $4} $3=="unknown"{live[$2]=1}
+    END{for (s in seen) print s, t[s], (s in live) ? f[s] : "D"}' "$TMP/zchats" > "$TMP/zeron"
+  CODEG_TITLED="$CODEG_TITLED$(awk -F'\t' '$2!=""{printf "%s ", $1}' "$TMP/zeron")"
+}
+zeron_files() {  # chat id → journal files and scratch folder of a chat deleted in Zeron
+  local cid=$1 p
+  valid_id "$cid" || return 0
+  awk -F'\t' -v c="$cid" '$1==c && $3=="deleted"{f=1} END{exit !f}' "$TMP/zchats" || return 0
+  for p in "$ZERON_DIR"/profiles/*/journals/"$cid".* "$ZERON_DIR"/orgs/*/*/journals/"$cid".*; do
+    [ -f "$p" ] && echo "$p"
+  done
+  # only a direct child of scratch/ that no other remaining chat works in
+  ZROOT="$ZERON_DIR/scratch/" awk -F'\t' -v c="$cid" '
+    { n = substr($7, length(ENVIRON["ZROOT"]) + 1); sub(/\/.*/, "", n)
+      if (index($7, ENVIRON["ZROOT"]) != 1 || n == "" || n == "." || n == "..") next
+      if ($1 == c) own[n]=1; else if ($3 != "deleted") used[n]=1 }
+    END { for (n in own) if (!(n in used)) print ENVIRON["ZROOT"] n }' "$TMP/zchats" |
+    while IFS= read -r p; do [ -d "$p" ] && echo "$p"; done
+}
+zeron_leftovers() {  # $TMP/ids → index rows for deleted Zeron chats whose agent sessions are all gone
+  local cid harness cwd p mz
+  awk -F'\t' 'FILENAME==ARGV[1]{h[$1]=1; next} $3!="deleted"{next} {c[$1]=$5 "\t" $7} $2 in h{k[$1]=1}
+    END{for (i in c) if (!(i in k)) print i "\t" c[i]}' "$TMP/ids" "$TMP/zchats" |
+  while IFS="$TAB" read -r cid harness cwd; do
+    p=$(zeron_files "$cid"); [ -n "$p" ] || continue
+    mz=$(printf '%s\n' "$p" | tr '\n' '\0' | xargs -0 -I{} find {} -type f -print0 2>/dev/null |
+      xargs -0 "${STAT_CMD[@]}" 2>/dev/null | awk -F'\t' '{s+=$2} $1>m {m=$1} END{printf "%d\t%d", m, s}')
+    row zeron "$cid" "${mz%%$TAB*}" "${mz#*$TAB}" "${cwd:--}" "(deleted $harness chat)" "$(printf '%s\n' "$p" | head -1)" D
+  done
 }
 row() { printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$@"; }
 
@@ -342,29 +460,30 @@ finish_index() {  # raw index file → stdout
   awk -F'\t' '$3==""{print $7}' "$raw" | tr '\n' '\0' | xargs -0 "${STAT_CMD[@]}" 2>/dev/null > "$TMP/stat"
   awk -F'\t' -v OFS='\t' '
     function tidy(t) { gsub(/\\[nt]/, " ", t); gsub(/\\"/, "\"", t); gsub(/[\t\r\n ]+/, " ", t); sub(/^ /, "", t); return t }
-    FILENAME==ARGV[1] { if ($2 != "") ct[$1]=$2; if ($3 != "") del[$1]=1; next }
-    FILENAME==ARGV[2] { if ($2 != "") kt[$1]=$2; if ($3 != "") kf[$1]=kf[$1] $3; next }
-    FILENAME==ARGV[3] { if ($2 != "" && !($1 in mc)) mc[$1]=$2; if ($3 != "" && !($1 in mt)) mt[$1]=$3; next }
-    FILENAME==ARGV[4] { open[$0]=1; next }
-    FILENAME==ARGV[5] { p=$0; sub(/^[^\t]*\t[^\t]*\t/, "", p); smt[p]=$1; ssz[p]=$2; next }
+    FILENAME==ARGV[1] { if ($2 != "") ct[$1]=$2; if ($3 != "") del[$1]=1; else keep[$1]=1; next }
+    FILENAME==ARGV[2] { keep[$1]=1; if ($2 != "") kt[$1]=$2; if ($3 != "") kf[$1]=kf[$1] $3; next }
+    FILENAME==ARGV[3] { if ($2 != "") zt[$1]=$2; if ($3 == "D") zdel[$1]=1; else kf[$1]=kf[$1] $3; next }
+    FILENAME==ARGV[4] { if ($2 != "" && !($1 in mc)) mc[$1]=$2; if ($3 != "" && !($1 in mt)) mt[$1]=$3; next }
+    FILENAME==ARGV[5] { open[$0]=1; next }
+    FILENAME==ARGV[6] { p=$0; sub(/^[^\t]*\t[^\t]*\t/, "", p); smt[p]=$1; ssz[p]=$2; next }
     $2 !~ /^[A-Za-z0-9_-]+$/ { next }
     {
       if ($3 == "") { $3=smt[$7]+0; $4=ssz[$7]+0 }
-      if ($2 in ct) $6=ct[$2]; else if ($2 in kt) $6=kt[$2]; else if ($6 == "" && ($2 in mt)) $6=mt[$2]
+      if ($2 in ct) $6=ct[$2]; else if ($2 in kt) $6=kt[$2]; else if ($2 in zt) $6=zt[$2]; else if ($6 == "" && ($2 in mt)) $6=mt[$2]
       if ($2 in mc) $5=mc[$2]
       if ($6 == "" && ($1 == "antigravity" || $1 == "qodercn")) $6="(untitled)"
       $6=tidy($6)
       if ((($7 in open) || (($2 in kf) && kf[$2] ~ /\*/)) && $8 !~ /\*/) $8="*" $8
       if (($2 in kf) && kf[$2] ~ /A/ && $8 !~ /A/) $8=$8 "A"
-      if ($2 in del) $8=$8 "D"
+      if (($2 in del) || (($2 in zdel) && !($2 in keep))) $8=$8 "D"   # still in another UI: not a leftover
       for (i=1; i<=7; i++) if ($i == "") $i="-"
       print
-    }' "$TMP/codeg" "$TMP/kettu" "$TMP/meta" "$TMP/open" "$TMP/stat" "$raw"
+    }' "$TMP/codeg" "$TMP/kettu" "$TMP/zeron" "$TMP/meta" "$TMP/open" "$TMP/stat" "$raw"
 }
 
 scan() {  # $1 = agent filter
   local a; a=$(norm_agent "${1:-all}")
-  codeg_map; kettu_map; : > "$TMP/meta"
+  codeg_map; kettu_map; zeron_map; : > "$TMP/meta"
   { [ "$a" = all ] || [ "$a" = claude ]      && scan_claude
     [ "$a" = all ] || [ "$a" = codex ]       && scan_codex
     [ "$a" = all ] || [ "$a" = antigravity ] && scan_antigravity
@@ -374,7 +493,7 @@ scan() {  # $1 = agent filter
 }
 
 # ---------------------------------------------------------------- display
-FLAGS_HELP="flags: * running (protected)  D deleted in Codeg UI  A archived (Codex/Kettu)"
+FLAGS_HELP="flags: * running (protected)  D deleted in Codeg/Zeron  A archived (Codex/Kettu/Zeron)"
 print_table() {  # stdin: index; also writes LAST
   local tw
   cat > "$LAST"
@@ -424,6 +543,7 @@ tidy_lines() { sed -E 's/\\[nt]/ /g; s/\\"/"/g; s/[[:space:]]+/ /g; s/^ //' | gr
 cmd_show() {
   [ $# -ge 1 ] || die "usage: $PROG show <SEL>"
   resolve "$@" > "$TMP/show" || exit 1
+  zeron_map
   local agent id mt size cwd title path fl
   while IFS="$TAB" read -r agent id mt size cwd title path fl; do
     echo "${B}$agent${N}  $id  ${R}$fl${N}"
@@ -452,6 +572,7 @@ cmd_show() {
         }
       ' "$KETTU_SESSIONS" "$id" 2>/dev/null
     fi
+    awk -F'\t' -v s="$id" '$2==s{printf "  Zeron: %s  %s%s\n", substr($1,1,8), $8, $3=="deleted" ? "(deleted)" : $4 ~ /A/ ? " [archived]" : ""}' "$TMP/zchats"
     echo "  First user messages:"
     case $agent in
       claude|qodercn) [ -f "$path" ] && grep '"type":"user"' "$path" | grep -v '"tool_result"' | grep -v '"isMeta":true' \
@@ -493,6 +614,7 @@ related_files() {  # agent id mainpath → files/dirs to remove
           [ -e "$p" ] && echo "$p"
         done
       done ;;
+    zeron) zeron_files "$id" ;;
   esac
 }
 
@@ -630,12 +752,24 @@ delete_kettu() {  # agent id → remove matching Kettu session entries, thread/s
   done <<< "$kids"
 }
 
+delete_zeron() {  # agent id → leftovers of its deleted Zeron chat
+  local cid p
+  # a chat that ran several agent sessions keeps its journal (the only link to them) for `orphans`
+  while IFS= read -r cid; do
+    while IFS= read -r p; do [ -n "$p" ] && rm_path "$p"; done < <(zeron_files "$cid")
+  done < <(awk -F'\t' -v s="$1" '{n[$1]++} $2==s && $3=="deleted"{c[$1]=1} END{for (i in c) if (n[i]==1) print i}' "$TMP/zchats")
+}
+
 delete_one() {  # agent id path
   local agent=$1 id=$2 path=$3 db t col p cids=""
   valid_id "$id" || { warn "skipping invalid ID: $id"; return; }
+  if [ "$agent" = zeron ]; then   # leftovers only; $id is a Zeron chat
+    while IFS= read -r p; do rm_path "$p"; done < <(zeron_files "$id"); return
+  fi
   [ -f "$CODEG_DB" ] && cids=$(sq "$CODEG_DB" "select group_concat(id) from conversation where external_id='$id'")
   [ -n "$cids" ] && rm_rows "$CODEG_DB" conversation "id in ($cids)"
   delete_kettu "$id"
+  delete_zeron "$id"
 
   case $agent in
     claude)
@@ -732,6 +866,12 @@ do_delete() {  # stdin: index rows
   echo
   if [ $PURGE = 1 ]; then echo "${R}--purge removes them permanently, this cannot be undone.${N}"
   else echo "${D}They move to the session trash; '$PROG restore' brings them back.${N}"; fi
+  zeron_map
+  awk -F'\t' 'FILENAME==ARGV[1]{s[$2]=1; next} $3=="live" && ($2 in s)' "$TMP/sel" "$TMP/zchats" > "$TMP/zlive"
+  if [ -s "$TMP/zlive" ]; then
+    echo "${Y}note:${N} these chats stay in Zeron but lose their agent session; delete them in Zeron too:"
+    awk -F'\t' '{printf "  %s  %s\n", substr($1,1,8), $8}' "$TMP/zlive"
+  fi
   if [ "$DRY_RUN" = 1 ]; then
     echo; echo "${B}Dry run complete - no changes made.${N} Would remove $(plural "$n" session), $(human "$total")"
     return 0
@@ -792,9 +932,10 @@ cmd_orphans() {
   parse_del_flags "$@"
   scan all > "$TMP/all"
   awk -F'\t' '$8 ~ /D/' "$TMP/all" > "$TMP/o"
-  if [ -s "$TMP/o" ]; then echo "Sessions deleted in Codeg whose files still exist:"; do_delete < "$TMP/o"
-  else echo "No leftover deleted sessions ${G}✓${N}"; fi
   cut -f2 "$TMP/all" | sort -u > "$TMP/ids"
+  zeron_leftovers >> "$TMP/o"
+  if [ -s "$TMP/o" ]; then echo "Sessions deleted in Codeg or Zeron whose files still exist:"; do_delete < "$TMP/o"
+  else echo "No leftover deleted sessions ${G}✓${N}"; fi
   if [ -f "$CODEG_DB" ]; then
     sq -readonly -separator "$TAB" "$CODEG_DB" "select id, external_id, agent_type, coalesce(title,'') from conversation where external_id is not null and deleted_at is null" \
       | awk -F'\t' 'FILENAME==ARGV[1]{h[$1]=1;next} !($2 in h)' "$TMP/ids" - > "$TMP/dangling"
@@ -821,6 +962,15 @@ cmd_orphans() {
       echo; echo "These Kettu sessions have no source files anymore (info only; archive and delete them in Kettu):"
       awk -F'\t' '{printf "  %-8s %-12s %s  %s\n",$1,$3,substr($2,1,8),$4}' "$TMP/kdangling"
     fi
+  fi
+  # only chats hosted here, and only agents ags can scan
+  awk -F'\t' 'FILENAME==ARGV[1]{h[$1]=1; next} $3!="live" || $6!=1 {next} $2 in h{k[$1]=1}
+    $5 ~ /^(claude-code|codex|antigravity)$/ {printf "%s\t  %-8s %-12s %s  %s\n", $1, substr($1,1,8), $5, substr($2,1,8), $8}
+    END{for (i in k) print i "\tKEEP"}' "$TMP/ids" "$TMP/zchats" |
+    awk -F'\t' '$2=="KEEP"{k[$1]=1; next} {l[++n]=$2; c[n]=$1} END{for (i=1; i<=n; i++) if (!(c[i] in k)) print l[i]}' > "$TMP/zdangling"
+  if [ -s "$TMP/zdangling" ]; then
+    echo; echo "These Zeron chats have no source files anymore (info only; delete them in Zeron):"
+    cat "$TMP/zdangling"
   fi
 }
 

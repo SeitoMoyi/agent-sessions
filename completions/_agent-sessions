@@ -5,7 +5,7 @@ local -a cmds opts
 cmds=(
   'list:list sessions'            'show:show one session'
   'rm:remove sessions'            'prune:remove sessions older than N days'
-  'orphans:clean sessions deleted in Codeg'
+  'orphans:clean sessions deleted in Codeg/Zeron'
   'trash:list the session trash'  'restore:restore from the trash'
   'empty-trash:empty the trash'   'log:recent operations'
   'update:update from GitHub' 'version:print version'
